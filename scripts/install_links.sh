@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent tri-harness installer & verifier for staining-workflow
-# Harnesses: Antigravity (~/.gemini/config/plugins/ + ~/.agents/skills/),
-#            Codex (~/.codex/skills/ + ~/.codex/AGENTS.md),
-#            Claude Code (~/.claude/skills/).
+# Idempotent multi-harness installer & verifier for staining-workflow
+# Harnesses:
+#   antigravity : ~/.gemini/config/plugins/staining-workflow/ (+ optional ~/.agents/skills/fiji-skill)
+#   codex       : ~/.codex/skills/staining-analysis-presentation (+ optional delimited block in ~/.codex/AGENTS.md)
+#   claude      : ~/.claude/skills/staining-analysis-presentation (+ optional ~/.claude/skills/fiji-skill)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PLUGIN_SRC="${REPO_ROOT}/plugin"
 
 PLUGIN_DST="${HOME}/.gemini/config/plugins/staining-workflow"
-SKILL_CANONICAL="${PLUGIN_DST}/skills/staining-analysis-presentation"
 FIJI_SRC="${HOME}/.codex/skills/fiji-skill"
 
 AGY_FIJI_LINK="${HOME}/.agents/skills/fiji-skill"
@@ -23,20 +23,73 @@ CODEX_AGENTS_MD="${HOME}/.codex/AGENTS.md"
 CODEX_AGENTS_BAK="${HOME}/.codex/AGENTS.md.bak-staining-workflow"
 
 MODE="install"
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) MODE="dry-run" ;;
-    --verify)  MODE="verify" ;;
+TARGET="all"
+EDIT_CODEX_AGENTS_MD=1
+
+usage() {
+  cat <<'EOF'
+Usage: bash scripts/install_links.sh [OPTIONS]
+
+Options:
+  --target <spec>       Target harness(es): auto | all | antigravity | codex | claude
+                        (comma-separated allowed, e.g. antigravity,codex; default: all)
+  --no-codex-agents-md  Do not append the coordination rule block to ~/.codex/AGENTS.md
+  --dry-run             Preview planned operations without modifying files
+  --verify              Verify installed plugin files, symlinks, dedup guard, and rules
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) MODE="dry-run"; shift ;;
+    --verify)  MODE="verify"; shift ;;
+    --no-codex-agents-md) EDIT_CODEX_AGENTS_MD=0; shift ;;
+    --target)
+      [[ $# -ge 2 ]] || { echo "Missing value for --target" >&2; exit 1; }
+      TARGET="$2"; shift 2 ;;
+    --target=*)
+      TARGET="${1#*=}"; shift ;;
     --help|-h)
-      echo "Usage: bash scripts/install_links.sh [--dry-run | --verify]"
-      exit 0
-      ;;
+      usage; exit 0 ;;
     *)
-      echo "Unknown option: $arg" >&2
-      exit 1
-      ;;
+      echo "Unknown option: $1" >&2
+      exit 1 ;;
   esac
 done
+
+DO_AGY=0
+DO_CODEX=0
+DO_CLAUDE=0
+
+if [[ "$TARGET" == "auto" ]]; then
+  [[ -d "${HOME}/.gemini" ]] && DO_AGY=1
+  [[ -d "${HOME}/.codex" ]] && DO_CODEX=1
+  [[ -d "${HOME}/.claude" ]] && DO_CLAUDE=1
+  if [[ "$DO_AGY" -eq 0 && "$DO_CODEX" -eq 0 && "$DO_CLAUDE" -eq 0 ]]; then
+    DO_AGY=1
+  fi
+elif [[ "$TARGET" == "all" ]]; then
+  DO_AGY=1; DO_CODEX=1; DO_CLAUDE=1
+else
+  IFS=',' read -ra PARTS <<< "$TARGET"
+  for part in "${PARTS[@]}"; do
+    case "$part" in
+      antigravity) DO_AGY=1 ;;
+      codex)       DO_CODEX=1 ;;
+      claude)      DO_CLAUDE=1 ;;
+      *)
+        echo "Unknown target: $part (expected auto|all|antigravity|codex|claude)" >&2
+        exit 1 ;;
+    esac
+  done
+fi
+
+if [[ "$DO_AGY" -eq 1 ]]; then
+  SKILL_CANONICAL="${PLUGIN_DST}/skills/staining-analysis-presentation"
+else
+  SKILL_CANONICAL="${PLUGIN_SRC}/skills/staining-analysis-presentation"
+fi
 
 CODEX_BLOCK=$(cat <<'EOF'
 <!-- STAINING-WORKFLOW:START -->
@@ -50,13 +103,32 @@ EOF
 )
 
 if [[ "$MODE" == "dry-run" ]]; then
-  echo "[DRY-RUN] Would sync plugin: ${PLUGIN_SRC} -> ${PLUGIN_DST}"
-  echo "[DRY-RUN] Would symlink:     ${AGY_FIJI_LINK} -> ${FIJI_SRC}"
-  echo "[DRY-RUN] Would enforce NO:  ${AGY_DUPLICATE_GUARD} (prevent Antigravity duplicate discovery)"
-  echo "[DRY-RUN] Would symlink:     ${CODEX_SKILL_LINK} -> ${SKILL_CANONICAL}"
-  echo "[DRY-RUN] Would symlink:     ${CLAUDE_SKILL_LINK} -> ${SKILL_CANONICAL}"
-  echo "[DRY-RUN] Would symlink:     ${CLAUDE_FIJI_LINK} -> ${FIJI_SRC}"
-  echo "[DRY-RUN] Would upsert delimited STAINING-WORKFLOW block in: ${CODEX_AGENTS_MD} (backup: ${CODEX_AGENTS_BAK})"
+  echo "[DRY-RUN] Targets resolved: antigravity=${DO_AGY} codex=${DO_CODEX} claude=${DO_CLAUDE}"
+  if [[ "$DO_AGY" -eq 1 ]]; then
+    echo "[DRY-RUN] Would sync plugin: ${PLUGIN_SRC} -> ${PLUGIN_DST}"
+    echo "[DRY-RUN] Would enforce NO:  ${AGY_DUPLICATE_GUARD} (prevent Antigravity duplicate discovery)"
+    if [[ -d "${FIJI_SRC}" ]]; then
+      echo "[DRY-RUN] Would symlink:     ${AGY_FIJI_LINK} -> ${FIJI_SRC}"
+    else
+      echo "[DRY-RUN] Would skip optional fiji-skill symlink (${FIJI_SRC} not present)"
+    fi
+  fi
+  if [[ "$DO_CODEX" -eq 1 ]]; then
+    echo "[DRY-RUN] Would symlink:     ${CODEX_SKILL_LINK} -> ${SKILL_CANONICAL}"
+    if [[ "$EDIT_CODEX_AGENTS_MD" -eq 1 ]]; then
+      echo "[DRY-RUN] Would upsert delimited STAINING-WORKFLOW block in: ${CODEX_AGENTS_MD} (backup: ${CODEX_AGENTS_BAK})"
+    else
+      echo "[DRY-RUN] Would skip editing ${CODEX_AGENTS_MD} (--no-codex-agents-md)"
+    fi
+  fi
+  if [[ "$DO_CLAUDE" -eq 1 ]]; then
+    echo "[DRY-RUN] Would symlink:     ${CLAUDE_SKILL_LINK} -> ${SKILL_CANONICAL}"
+    if [[ -d "${FIJI_SRC}" ]]; then
+      echo "[DRY-RUN] Would symlink:     ${CLAUDE_FIJI_LINK} -> ${FIJI_SRC}"
+    else
+      echo "[DRY-RUN] Would skip optional fiji-skill symlink (${FIJI_SRC} not present)"
+    fi
+  fi
   exit 0
 fi
 
@@ -88,69 +160,83 @@ if [[ "$MODE" == "verify" ]]; then
     fi
   }
 
-  check_file "${PLUGIN_DST}/plugin.json"
-  check_file "${PLUGIN_DST}/rules/AGENTS.md"
-  check_file "${SKILL_CANONICAL}/SKILL.md"
-  python3 -c "import json; d=json.load(open('${PLUGIN_DST}/plugin.json')); assert d['name']=='staining-workflow'; print('OK   plugin.json parses cleanly (name=' + d['name'] + ')')"
+  if [[ "$DO_AGY" -eq 1 ]]; then
+    check_file "${PLUGIN_DST}/plugin.json"
+    check_file "${PLUGIN_DST}/rules/AGENTS.md"
+    check_file "${SKILL_CANONICAL}/SKILL.md"
+    python3 -c "import json; d=json.load(open('${PLUGIN_DST}/plugin.json')); assert d['name']=='staining-workflow'; print('OK   plugin.json parses cleanly (name=' + d['name'] + ')')"
 
-  if [[ -e "${AGY_DUPLICATE_GUARD}" || -L "${AGY_DUPLICATE_GUARD}" ]]; then
-    echo "FAIL duplicate skill detected in ~/.agents/skills/: ${AGY_DUPLICATE_GUARD}" >&2
-    FAIL=1
-  else
-    echo "OK   dedup: ${AGY_DUPLICATE_GUARD} absent (no Antigravity duplicate discovery)"
+    if [[ -e "${AGY_DUPLICATE_GUARD}" || -L "${AGY_DUPLICATE_GUARD}" ]]; then
+      echo "FAIL duplicate skill detected in ~/.agents/skills/: ${AGY_DUPLICATE_GUARD}" >&2
+      FAIL=1
+    else
+      echo "OK   dedup: ${AGY_DUPLICATE_GUARD} absent (no Antigravity duplicate discovery)"
+    fi
+
+    if [[ -d "${FIJI_SRC}" ]]; then
+      check_link "${AGY_FIJI_LINK}" "${FIJI_SRC}"
+    else
+      echo "SKIP optional upstream fiji-skill not found at ${FIJI_SRC}"
+    fi
   fi
 
-  check_link "${AGY_FIJI_LINK}" "${FIJI_SRC}"
-  check_link "${CODEX_SKILL_LINK}" "${SKILL_CANONICAL}"
-  check_link "${CLAUDE_SKILL_LINK}" "${SKILL_CANONICAL}"
-  check_link "${CLAUDE_FIJI_LINK}" "${FIJI_SRC}"
+  if [[ "$DO_CODEX" -eq 1 ]]; then
+    check_link "${CODEX_SKILL_LINK}" "${SKILL_CANONICAL}"
+    if [[ "$EDIT_CODEX_AGENTS_MD" -eq 1 ]]; then
+      if [[ -f "${CODEX_AGENTS_MD}" ]] && grep -q "<!-- STAINING-WORKFLOW:START -->" "${CODEX_AGENTS_MD}" && grep -q "<!-- STAINING-WORKFLOW:END -->" "${CODEX_AGENTS_MD}"; then
+        echo "OK   codex rule block present in ${CODEX_AGENTS_MD}"
+      else
+        echo "FAIL codex rule block missing in ${CODEX_AGENTS_MD}" >&2
+        FAIL=1
+      fi
+    fi
+  fi
 
-  if grep -q "<!-- STAINING-WORKFLOW:START -->" "${CODEX_AGENTS_MD}" && grep -q "<!-- STAINING-WORKFLOW:END -->" "${CODEX_AGENTS_MD}"; then
-    echo "OK   codex rule block present in ${CODEX_AGENTS_MD}"
-  else
-    echo "FAIL codex rule block missing in ${CODEX_AGENTS_MD}" >&2
-    FAIL=1
+  if [[ "$DO_CLAUDE" -eq 1 ]]; then
+    check_link "${CLAUDE_SKILL_LINK}" "${SKILL_CANONICAL}"
+    if [[ -d "${FIJI_SRC}" ]]; then
+      check_link "${CLAUDE_FIJI_LINK}" "${FIJI_SRC}"
+    else
+      echo "SKIP optional upstream fiji-skill not found at ${FIJI_SRC}"
+    fi
   fi
 
   exit "$FAIL"
 fi
 
 # --- INSTALL MODE ---
-mkdir -p "${HOME}/.gemini/config/plugins" "${HOME}/.agents/skills" "${HOME}/.codex/skills" "${HOME}/.claude/skills"
-
-# 1. Verify source exists before touching destination, then sync plugin directory cleanly
+# 1. Verify source exists before touching any destination
 if [[ ! -d "${PLUGIN_SRC}" || ! -f "${PLUGIN_SRC}/plugin.json" ]]; then
   echo "FAIL plugin source missing or invalid: ${PLUGIN_SRC}" >&2
   exit 1
 fi
-rm -rf "${PLUGIN_DST}"
-cp -R "${PLUGIN_SRC}" "${PLUGIN_DST}"
-python3 -c "import json; d=json.load(open('${PLUGIN_DST}/plugin.json')); assert d['name']=='staining-workflow'"
 
-# 2. Enforce Antigravity deduplication (never keep duplicate staining-analysis-presentation in ~/.agents/skills)
-if [[ -L "${AGY_DUPLICATE_GUARD}" ]]; then
-  rm -f "${AGY_DUPLICATE_GUARD}"
+if [[ "$DO_AGY" -eq 1 ]]; then
+  mkdir -p "${HOME}/.gemini/config/plugins" "${HOME}/.agents/skills"
+  rm -rf "${PLUGIN_DST}"
+  cp -R "${PLUGIN_SRC}" "${PLUGIN_DST}"
+  python3 -c "import json; d=json.load(open('${PLUGIN_DST}/plugin.json')); assert d['name']=='staining-workflow'"
+
+  # Enforce Antigravity deduplication (never keep duplicate staining-analysis-presentation in ~/.agents/skills)
+  if [[ -L "${AGY_DUPLICATE_GUARD}" ]]; then
+    rm -f "${AGY_DUPLICATE_GUARD}"
+  fi
+
+  if [[ -d "${FIJI_SRC}" ]]; then
+    ln -sfn "${FIJI_SRC}" "${AGY_FIJI_LINK}"
+  fi
 fi
 
-# 3. Symlink fiji-skill into Antigravity & Claude Code (without copying source)
-if [[ -d "${FIJI_SRC}" ]]; then
-  ln -sfn "${FIJI_SRC}" "${AGY_FIJI_LINK}"
-  ln -sfn "${FIJI_SRC}" "${CLAUDE_FIJI_LINK}"
-else
-  echo "WARN ${FIJI_SRC} not found; skipping fiji-skill symlinks" >&2
-fi
+if [[ "$DO_CODEX" -eq 1 ]]; then
+  mkdir -p "${HOME}/.codex/skills"
+  ln -sfn "${SKILL_CANONICAL}" "${CODEX_SKILL_LINK}"
 
-# 4. Symlink staining-analysis-presentation into Codex & Claude Code
-ln -sfn "${SKILL_CANONICAL}" "${CODEX_SKILL_LINK}"
-ln -sfn "${SKILL_CANONICAL}" "${CLAUDE_SKILL_LINK}"
-
-# 5. Idempotently upsert delimited collaboration block into ~/.codex/AGENTS.md
-if [[ -f "${CODEX_AGENTS_MD}" && ! -f "${CODEX_AGENTS_BAK}" ]]; then
-  cp "${CODEX_AGENTS_MD}" "${CODEX_AGENTS_BAK}"
-fi
-touch "${CODEX_AGENTS_MD}"
-
-CODEX_BLOCK="${CODEX_BLOCK}" python3 - "${CODEX_AGENTS_MD}" <<'PYEOF'
+  if [[ "$EDIT_CODEX_AGENTS_MD" -eq 1 ]]; then
+    if [[ -f "${CODEX_AGENTS_MD}" && ! -f "${CODEX_AGENTS_BAK}" ]]; then
+      cp "${CODEX_AGENTS_MD}" "${CODEX_AGENTS_BAK}"
+    fi
+    touch "${CODEX_AGENTS_MD}"
+    CODEX_BLOCK="${CODEX_BLOCK}" python3 - "${CODEX_AGENTS_MD}" <<'PYEOF'
 import os, re, sys
 from pathlib import Path
 
@@ -165,5 +251,15 @@ else:
     new_text = text + sep + block
 target.write_text(new_text, encoding="utf-8")
 PYEOF
+  fi
+fi
 
-echo "Installed staining-workflow across Antigravity, Codex, and Claude Code."
+if [[ "$DO_CLAUDE" -eq 1 ]]; then
+  mkdir -p "${HOME}/.claude/skills"
+  ln -sfn "${SKILL_CANONICAL}" "${CLAUDE_SKILL_LINK}"
+  if [[ -d "${FIJI_SRC}" ]]; then
+    ln -sfn "${FIJI_SRC}" "${CLAUDE_FIJI_LINK}"
+  fi
+fi
+
+echo "Installed staining-workflow (antigravity=${DO_AGY}, codex=${DO_CODEX}, claude=${DO_CLAUDE})."

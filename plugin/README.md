@@ -2,6 +2,8 @@
 
 Bidirectional biomedical staining analysis and publication presentation suite bridging upstream image-analysis skills (`qupath-pathology`, `fiji-skill`) with downstream statistics, Depth-B multi-panel compositing, and bilingual caption generation (`staining-analysis-presentation`).
 
+Full documentation, architecture, and one-shot Agent self-install instructions: <https://github.com/chenpg2/staining-workflow>
+
 ## Architecture
 
 - **`rules/AGENTS.md`**: Always-on lightweight coordination rule aligning proactive upstream exports and reactive downstream backfill callbacks.
