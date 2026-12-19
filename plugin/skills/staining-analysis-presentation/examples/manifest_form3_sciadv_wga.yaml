@@ -1,0 +1,60 @@
+project: sciadv_2024_prodh_cardiac_remodeling_demo
+stain: WGA
+form: form3
+journal_preset: science_advances
+source_tool: fiji
+tile_aspect: 1.0
+datasets:
+  - id: fibrosis_rate
+    path: data/masson_fibrosis_rate.csv
+    source_tool: fiji
+    metric_column: "%Area"
+    design: two_way
+    factor_a: surgery
+    factor_b: treatment
+    plot_type: bar_paired
+    ylabel: "Fibrosis rate (%)"
+    p_style: exact
+    group_order: ["Sham+Vector", "Sham+PRODH", "TAC+Vector", "TAC+PRODH"]
+  - id: wga_csa
+    path: data/wga_single_cell_area.csv
+    source_tool: fiji
+    metric_column: Area
+    observation_unit: cell
+    nested_model: bio_replicate_mean
+    design: two_way
+    factor_a: surgery
+    factor_b: treatment
+    plot_type: violin_superplot
+    ylabel: "Relative cross-sectional area (fold)"
+    p_style: exact
+    group_order: ["Sham+Vector", "Sham+PRODH", "TAC+Vector", "TAC+PRODH"]
+images:
+  - id: sham_vec_wga
+    group: Sham+Vector
+    stain: WGA
+    path: images/sham_vec_wga_rgb.png
+    calibration_mode: microscopy
+    um_per_px: 0.5
+    bar_length: 50
+  - id: sham_prodh_wga
+    group: Sham+PRODH
+    stain: WGA
+    path: images/sham_prodh_wga_rgb.png
+    calibration_mode: microscopy
+    um_per_px: 0.5
+    bar_length: 50
+  - id: tac_vec_wga
+    group: TAC+Vector
+    stain: WGA
+    path: images/tac_vec_wga_rgb.png
+    calibration_mode: microscopy
+    um_per_px: 0.5
+    bar_length: 50
+  - id: tac_prodh_wga
+    group: TAC+PRODH
+    stain: WGA
+    path: images/tac_prodh_wga_rgb.png
+    calibration_mode: microscopy
+    um_per_px: 0.5
+    bar_length: 50

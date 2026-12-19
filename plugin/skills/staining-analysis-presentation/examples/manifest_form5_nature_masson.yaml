@@ -1,0 +1,39 @@
+project: nature_2023_cpt1b_masson_demo
+stain: Masson's Trichrome
+form: form5
+journal_preset: nature
+source_tool: qupath
+tile_aspect: 1.0
+timeline:
+  unit: days
+  events:
+    - { t: 0, label: "I-R" }
+    - { t: 10, label: "TAM" }
+    - { t: 31, label: "Analysis" }
+datasets:
+  - id: fibrosis
+    path: data/masson_fibrosis.csv
+    source_tool: qupath
+    metric_column: fibrotic_area_mm2
+    denominator_column: heart_area_mm2
+    dual_metric: true
+    observation_unit: sample
+    ylabel: "Total fibrotic area (mm²)"
+    normalized_ylabel: "Total fibrotic area normalized to heart size (%)"
+    p_style: stars
+    group_order: ["Control", "Cpt1b_iKO"]
+images:
+  - id: ctrl_heart
+    group: Control
+    stain: Masson
+    path: images/control_masson_rgb.png
+    calibration_mode: macro
+    mm_per_px: 0.01
+    bar_length: 1.0
+  - id: iko_heart
+    group: Cpt1b_iKO
+    stain: Masson
+    path: images/cpt1b_iko_masson_rgb.png
+    calibration_mode: macro
+    mm_per_px: 0.01
+    bar_length: 1.0
