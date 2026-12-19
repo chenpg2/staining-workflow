@@ -73,9 +73,10 @@ def make_raw_16bit_tiff(
     rng = np.random.default_rng(123)
     if channels == 1:
         arr = rng.integers(100, 4000, size=(h, w), dtype=np.uint16)
+        tifffile.imwrite(path, arr, photometric="minisblack")
     else:
         arr = rng.integers(100, 4000, size=(channels, h, w), dtype=np.uint16)
-    tifffile.imwrite(path, arr)
+        tifffile.imwrite(path, arr, photometric="minisblack")
     return path
 
 
