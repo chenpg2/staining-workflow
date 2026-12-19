@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+.superpowers/
+tmp_out/
+.DS_Store
