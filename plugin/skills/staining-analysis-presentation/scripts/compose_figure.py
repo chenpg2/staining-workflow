@@ -28,13 +28,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common import (
     apply_matplotlib_style,
-    extract_metadata_from_source,
     get_journal_style,
     load_manifest,
-    load_table,
-    resolve_columns,
+    resolve_calibration_mode,
     resolve_path,
 )
+from plot_stats import prepare_dataset_frame as _prepare_dataset_frame
 from plot_stats import render_all_stat_panels, render_stat_panel
 from validate_inputs import inspect_image_tile, validate_manifest
 
@@ -264,12 +263,17 @@ def _decorate_tile_axes(
     img_cfg: dict[str, Any],
     base_dir: Path,
     aspect: float | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Load, display, and annotate a single microscopy tile."""
     img_path = resolve_path(img_cfg["path"], base_dir)
     info = inspect_image_tile(img_path)
     rgb, trim_x, trim_y = _load_rgb_tile_with_offset(img_path, crop_box=img_cfg.get("crop_box"), aspect=aspect)
     ax.imshow(rgb)
+    # Lock exact tile pixel bounds so out-of-bounds GeoJSON/polygon vertices clip cleanly
+    ax.set_xlim(-0.5, rgb.shape[1] - 0.5)
+    ax.set_ylim(rgb.shape[0] - 0.5, -0.5)
+    ax.set_autoscale_on(False)
     ax.set_xticks([])
     ax.set_yticks([])
     for sp in ax.spines.values():
@@ -307,7 +311,7 @@ def _decorate_tile_axes(
             zorder=9,
         )
 
-    cal_mode = str(img_cfg.get("calibration_mode", "microscopy")).lower()
+    cal_mode = resolve_calibration_mode(img_cfg, manifest or {})
     if cal_mode == "microscopy":
         um_px = img_cfg.get("um_per_px") if img_cfg.get("um_per_px") is not None else info.get("tiff_um_per_px")
         draw_scale_bar(ax, rgb.shape, um_per_px=um_px, bar_length=img_cfg.get("bar_length"), img_arr=rgb)
@@ -331,7 +335,7 @@ def _render_image_section(
     images = manifest.get("images") or []
     form = str(manifest.get("form", "form2")).lower()
     timeline_cfg = manifest.get("timeline")
-    radiance_imgs = [im for im in images if str(im.get("calibration_mode", "")).lower() == "radiance"]
+    radiance_imgs = [im for im in images if resolve_calibration_mode(im, manifest) == "radiance"]
     has_radiance = len(radiance_imgs) > 0
     roi_drawn = 0
     tiles_drawn = 0
@@ -361,7 +365,7 @@ def _render_image_section(
                 tiles_drawn += 1
 
             ax_main = parent_fig.add_subplot(sub_gs[r_idx, col])
-            dec = _decorate_tile_axes(ax_main, im_cfg, base_dir, aspect=1.0)
+            dec = _decorate_tile_axes(ax_main, im_cfg, base_dir, aspect=1.0, manifest=manifest)
             roi_drawn += dec["roi_drawn"]
             tiles_drawn += 1
             if r_idx == 0:
@@ -374,7 +378,7 @@ def _render_image_section(
                 ax_ch = parent_fig.add_subplot(sub_gs[r_idx, col])
                 ch_cfg = dict(ch)
                 ch_cfg.setdefault("calibration_mode", "none")
-                dec_c = _decorate_tile_axes(ax_ch, ch_cfg, base_dir, aspect=1.0)
+                dec_c = _decorate_tile_axes(ax_ch, ch_cfg, base_dir, aspect=1.0, manifest=manifest)
                 roi_drawn += dec_c["roi_drawn"]
                 tiles_drawn += 1
                 if ch.get("label"):
@@ -382,11 +386,32 @@ def _render_image_section(
                 col += 1
         return {"images_drawn": tiles_drawn, "roi_overlays_drawn": roi_drawn, "radiance_colorbar_drawn": False}
 
-    # Standard grid: rows = stains, cols = groups (+ optional top timeline + optional right radiance colorbar)
+    # Standard grid: rows = stains, cols = disambiguated column labels (never overwrite duplicate (stain, group))
     stains = list(dict.fromkeys(str(im.get("stain", manifest.get("stain", "Stain"))) for im in images))
-    groups = list(dict.fromkeys(str(im.get("group", f"G{i+1}")) for i, im in enumerate(images)))
-    n_rows, n_cols = len(stains), len(groups)
-    tile_map = {(str(im.get("stain", manifest.get("stain", "Stain"))), str(im.get("group", f"G{i+1}"))): im for i, im in enumerate(images)}
+    raw_pairs = [(str(im.get("stain", manifest.get("stain", "Stain"))), str(im.get("group", f"G{i+1}"))) for i, im in enumerate(images)]
+    has_dup_slots = len(set(raw_pairs)) < len(raw_pairs)
+
+    col_keys: list[str] = []
+    tile_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for i, im in enumerate(images):
+        st = str(im.get("stain", manifest.get("stain", "Stain")))
+        grp = str(im.get("group", f"G{i+1}"))
+        if has_dup_slots:
+            if im.get("timepoint") is not None:
+                ck = f"{grp} ({im['timepoint']})"
+            elif im.get("id"):
+                ck = str(im["id"])
+            else:
+                ck = f"{grp} #{i+1}"
+        else:
+            ck = grp
+        if (st, ck) in tile_map:
+            ck = f"{ck} #{i+1}"
+        if ck not in col_keys:
+            col_keys.append(ck)
+        tile_map[(st, ck)] = im
+
+    n_rows, n_cols = len(stains), len(col_keys)
 
     if timeline_cfg:
         v_gs = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer_spec, height_ratios=[0.32, 1.0], hspace=0.14)
@@ -413,17 +438,17 @@ def _render_image_section(
 
     aspect = float(manifest.get("tile_aspect", 1.0))
     for r_idx, st in enumerate(stains):
-        for c_idx, grp in enumerate(groups):
+        for c_idx, ck in enumerate(col_keys):
             ax = parent_fig.add_subplot(tiles_gs[r_idx, c_idx])
-            im_cfg = tile_map.get((st, grp))
+            im_cfg = tile_map.get((st, ck))
             if im_cfg is not None:
-                dec = _decorate_tile_axes(ax, im_cfg, base_dir, aspect=aspect)
+                dec = _decorate_tile_axes(ax, im_cfg, base_dir, aspect=aspect, manifest=manifest)
                 roi_drawn += dec["roi_drawn"]
                 tiles_drawn += 1
             else:
                 ax.axis("off")
             if r_idx == 0:
-                ax.set_title(grp, fontsize=8.0, fontweight="bold", pad=4)
+                ax.set_title(ck, fontsize=8.0, fontweight="bold", pad=4)
             if c_idx == 0:
                 ax.set_ylabel(st, fontsize=8.0, fontweight="bold")
 
@@ -505,20 +530,7 @@ def compose_figure(
         for idx, (ds_id, ds_stats) in enumerate(stat_items):
             r, c = divmod(idx, stat_cols)
             ax = fig.add_subplot(stat_gs[r, c])
-            base_id = ds_stats.get("derived_from", ds_id)
-            cfg = dict(ds_cfgs.get(base_id, {}))
-            if ds_stats.get("derived_from"):
-                cfg["ylabel"] = cfg.get("normalized_ylabel") or f"{cfg.get('ylabel', base_id)} (%)"
-                cfg["plot_type"] = cfg.get("plot_type") or "bar_dual"
-            elif cfg.get("dual_metric") and not cfg.get("plot_type"):
-                cfg["plot_type"] = "bar_dual"
-            raw_df = pd.DataFrame()
-            if cfg.get("path"):
-                df_t = load_table(resolve_path(cfg["path"], base_dir))
-                df_t, _ = resolve_columns(df_t, manifest, cfg)
-                raw_df = extract_metadata_from_source(df_t, cfg, base_dir=base_dir)
-                if ds_stats.get("derived_from") and "metric" in raw_df.columns and "denominator" in raw_df.columns:
-                    raw_df["metric"] = 100.0 * raw_df["metric"] / raw_df["denominator"].replace(0, np.nan)
+            cfg, raw_df = _prepare_dataset_frame(manifest, base_dir, ds_stats, ds_id)
             render_stat_panel(cfg, ds_stats, raw_df, style, ax=ax)
             ax.text(-0.22, 1.08, _panel_letter(idx + 1, style["panel_case"]), transform=ax.transAxes, fontsize=10.5, fontweight="bold", va="top")
     elif has_imgs:
@@ -535,15 +547,7 @@ def compose_figure(
         for idx, (ds_id, ds_stats) in enumerate(stat_items):
             r, c = divmod(idx, stat_cols)
             ax = fig.add_subplot(stat_gs[r, c])
-            base_id = ds_stats.get("derived_from", ds_id)
-            cfg = dict(ds_cfgs.get(base_id, {}))
-            if ds_stats.get("derived_from"):
-                cfg["ylabel"] = cfg.get("normalized_ylabel") or f"{cfg.get('ylabel', base_id)} (%)"
-            raw_df = pd.DataFrame()
-            if cfg.get("path"):
-                df_t = load_table(resolve_path(cfg["path"], base_dir))
-                df_t, _ = resolve_columns(df_t, manifest, cfg)
-                raw_df = extract_metadata_from_source(df_t, cfg, base_dir=base_dir)
+            cfg, raw_df = _prepare_dataset_frame(manifest, base_dir, ds_stats, ds_id)
             render_stat_panel(cfg, ds_stats, raw_df, style, ax=ax)
             ax.text(-0.22, 1.08, _panel_letter(idx, style["panel_case"]), transform=ax.transAxes, fontsize=10.5, fontweight="bold", va="top")
 

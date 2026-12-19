@@ -74,6 +74,16 @@ When `validate_inputs.py` exits with code `2`, inspect `backfill_tickets.json` a
 
 > **MANDATORY FIJI GUARDRAIL:** Whenever dispatching a ticket with `target_skill: fiji-skill`, you MUST follow `fiji-skill`'s operating rule: propose the exact Fiji workflow, target image(s), parameters, and output paths and **wait for user approval** before running any mutating command (`open`, `setMinAndMax`, `Split Channels`, `saveAs`, etc.).
 
+### `export_measurement_table` — Export Missing Quantitative Table or Metric Column
+- **Why triggered**: Referenced CSV/TSV/XLSX file is missing, or the configured `metric_column` / correlation `x_column`/`y_column` is absent from exported headers.
+- **QuPath (`qupath-pathology`)**: Open *Measure → Export measurements* (`Annotations`, `Detections`, or `TMA`), ensure `Image` + target metric (`Positive %`, `H-score`, `DAB: Mean`, `Cell: Area`, `Area µm^2`) are exported to CSV/TSV.
+- **Fiji (`fiji-skill`) Proposal Pattern** *(present & await approval before running)*:
+  ```ijm
+  run("Set Measurements...", "area area_fraction mean integrated display redirect=None decimal=3");
+  // Measure target ROIs and save Results Table
+  saveAs("Results", "/abs/path/to/results.csv");
+  ```
+
 ### `lut_lock_export_rgb` — Convert 16-bit / Multi-Channel Stacks to Group-LUT-Locked 8-bit RGB
 - **Why triggered**: Image Contract (1A) rejects raw `uint16`, float, single-channel grayscale, or `(C,Y,X)`/`(Z,C,Y,X)` stacks because per-tile auto-contrast violates scientific image integrity.
 - **Fiji (`fiji-skill`) Proposal Pattern**:

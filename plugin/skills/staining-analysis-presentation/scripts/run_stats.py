@@ -19,6 +19,7 @@ import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
 from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.oneway import anova_oneway
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -35,16 +36,16 @@ from common import (
 
 
 def format_p_value(p: float) -> str:
-    """Format P-value in Nature/Science Advances publication style."""
+    """Format P-value in Nature/Science Advances style, aligned with asterisk thresholds."""
     if p is None or not np.isfinite(p):
         return "P = NA"
     if p < 0.0001:
-        return "P < 0.0001" if p < 0.00005 else "P < 0.001"
+        return "P < 0.0001"
     if p < 0.001:
         return "P < 0.001"
-    if p < 0.01:
-        return f"P = {p:.3f}"
     if p < 0.05:
+        if p >= 0.0495:
+            return f"P = {p:.4f}"
         return f"P = {p:.3f}"
     return f"P = {p:.2f}"
 
@@ -95,10 +96,14 @@ def _check_assumptions(groups_map: dict[str, np.ndarray]) -> dict[str, Any]:
 
     for g, vals in groups_map.items():
         arr = np.asarray(vals, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if len(arr) == 0:
+            normality[g] = None
+            continue
         if len(arr) < 6:
             small_n = True
         if len(arr) < 3 or float(np.ptp(arr)) == 0.0:
-            if float(np.ptp(arr)) == 0.0:
+            if len(arr) > 0 and float(np.ptp(arr)) == 0.0:
                 any_zero_var = True
             normality[g] = None
             continue
@@ -159,22 +164,32 @@ def _compare_two_groups(
 ) -> tuple[str, dict[str, Any]]:
     use_nonparam = force_nonparametric or assumptions["any_zero_variance"] or not assumptions["assume_normal"]
     if paired:
-        n = min(len(a), len(b))
-        a, b = a[:n], b[:n]
-        if use_nonparam:
-            diff = a - b
-            if float(np.all(diff == 0)):
-                p, stat_val = 1.0, 0.0
-            else:
+        diff = a - b
+        if len(diff) == 0 or float(np.all(diff == 0)):
+            p, stat_val = 1.0, 0.0
+            test_name = "Wilcoxon signed-rank test"
+        else:
+            diff_normal = True
+            if len(diff) >= 3 and float(np.ptp(diff)) > 0:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    _, p_dn = stats.shapiro(diff)
+                diff_normal = bool(np.isfinite(p_dn) and p_dn >= 0.05)
+            elif float(np.ptp(diff)) == 0.0:
+                diff_normal = False
+            if force_nonparametric or not diff_normal:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     res = stats.wilcoxon(a, b)
                 p, stat_val = float(res.pvalue), float(res.statistic)
-            test_name = "Wilcoxon signed-rank test"
-        else:
-            res = stats.ttest_rel(a, b)
-            p, stat_val = float(res.pvalue), float(res.statistic)
-            test_name = "Paired two-tailed Student's t-test"
+                test_name = "Wilcoxon signed-rank test"
+            else:
+                res = stats.ttest_rel(a, b)
+                p, stat_val = float(res.pvalue), float(res.statistic)
+                test_name = "Paired two-tailed Student's t-test"
+        if not np.isfinite(p):
+            p = 1.0
+            test_name = "Wilcoxon signed-rank test (degenerate differences)"
     else:
         if use_nonparam:
             p = _safe_mannwhitney(a, b)
@@ -189,9 +204,9 @@ def _compare_two_groups(
             p, stat_val = float(res.pvalue), float(res.statistic)
             test_name = "Two-tailed Welch's t-test"
 
-    if not np.isfinite(p):
-        p = _safe_mannwhitney(a, b)
-        test_name = "Two-tailed Mann-Whitney U test (fallback)"
+        if not np.isfinite(p):
+            p = _safe_mannwhitney(a, b)
+            test_name = "Two-tailed Mann-Whitney U test (fallback)"
 
     comp = {
         "group1": g1,
@@ -259,9 +274,13 @@ def _compare_multi_groups(
             })
         return "One-way ANOVA with Tukey's HSD post-hoc test", omnibus, pairwise
 
-    # Unequal variance parametric -> Welch's pairwise with Holm adjustment
-    f_stat, f_p = stats.f_oneway(*arrays)
-    omnibus = {"test": "One-way ANOVA (heteroscedastic fallback)", "statistic": float(f_stat), "p_value": float(f_p), "p_label": format_p_value(float(f_p))}
+    # Unequal variance parametric -> Welch's one-way ANOVA + Welch's pairwise with Holm adjustment
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        w_res = anova_oneway(arrays, use_var="unequal")
+    f_stat = float(w_res.statistic) if np.isfinite(w_res.statistic) else 0.0
+    f_p = float(w_res.pvalue) if np.isfinite(w_res.pvalue) else 1.0
+    omnibus = {"test": "Welch's one-way ANOVA", "statistic": f_stat, "p_value": f_p, "p_label": format_p_value(f_p)}
     pairs = list(itertools.combinations(group_order, 2))
     raw_ps = []
     for g1, g2 in pairs:
@@ -279,7 +298,7 @@ def _compare_multi_groups(
             "p_label": format_p_value(float(ap)),
             "stars": p_to_stars(float(ap)),
         })
-    return "Welch's pairwise t-tests with Holm correction", omnibus, pairwise
+    return "Welch's one-way ANOVA with Holm-adjusted Welch's pairwise t-tests", omnibus, pairwise
 
 
 def _run_two_way(
@@ -343,19 +362,22 @@ def _analyze_single_metric_df(
     stain_rule: dict[str, Any],
 ) -> tuple[dict[str, Any], pd.DataFrame]:
     df = df_raw.copy()
-    df["metric"] = pd.to_numeric(df[metric_col], errors="coerce")
-    df = df.dropna(subset=["metric"]).reset_index(drop=True)
     design = str(ds_cfg.get("design", "auto")).strip().lower()
     obs_unit = str(ds_cfg.get("observation_unit") or stain_rule.get("default_observation_unit", "sample")).lower()
     nested_model = str(ds_cfg.get("nested_model", "bio_replicate_mean")).lower()
 
-    # Special case: correlation (Form 8)
+    # Special case: correlation (Form 8) — runs BEFORE accessing metric_col
     if design == "correlation":
         x = pd.to_numeric(df["x"], errors="coerce")
         y = pd.to_numeric(df["y"], errors="coerce")
         valid = pd.DataFrame({"x": x, "y": y}).dropna()
         method = str(ds_cfg.get("correlation_method", "spearman")).lower()
-        if method == "pearson":
+        warn_list_corr: list[str] = []
+        if len(valid) < 2 or float(np.ptp(valid["x"].to_numpy(dtype=float))) == 0.0 or float(np.ptp(valid["y"].to_numpy(dtype=float))) == 0.0:
+            r, p = float("nan"), 1.0
+            test_name = "Pearson correlation" if method == "pearson" else "Spearman rank correlation"
+            warn_list_corr.append("constant_or_insufficient_correlation_input")
+        elif method == "pearson":
             r, p = stats.pearsonr(valid["x"], valid["y"])
             test_name = "Pearson correlation"
         else:
@@ -366,45 +388,70 @@ def _analyze_single_metric_df(
             "primary_test": test_name,
             "pseudoreplication_guard": "sample_level",
             "n_samples": int(len(valid)),
-            "correlation": {"method": method, "r": float(r), "p_value": float(p), "p_label": format_p_value(float(p))},
+            "correlation": {"method": method, "r": None if not np.isfinite(r) else float(r), "p_value": float(p), "p_label": format_p_value(float(p))},
             "group_summaries": {},
             "pairwise": [],
-            "warnings": [],
+            "warnings": warn_list_corr,
         }
         return result, valid
 
+    df["metric"] = pd.to_numeric(df[metric_col], errors="coerce")
+    df = df.dropna(subset=["metric"]).reset_index(drop=True)
+
     # Special case: longitudinal (Form 6)
     if design == "longitudinal" and "timepoint" in df.columns:
-        group_order = list(ds_cfg.get("group_order") or pd.unique(df["group"].astype(str)))
-        tp_order = sorted(pd.unique(df["timepoint"]))
+        df["group"] = df["group"].astype(str)
+        group_order = [str(g) for g in (ds_cfg.get("group_order") or pd.unique(df["group"]))]
+        tp_num = pd.to_numeric(df["timepoint"], errors="coerce")
+        if tp_num.notna().all():
+            df["_tp_sort"] = tp_num.astype(float)
+            tp_order = sorted(df["_tp_sort"].unique().tolist())
+            tp_col = "_tp_sort"
+        else:
+            tp_order = sorted(pd.unique(df["timepoint"]).tolist(), key=str)
+            tp_col = "timepoint"
+
         tp_results = []
         for tp in tp_order:
-            sub = df[df["timepoint"] == tp]
+            sub = df[df[tp_col] == tp]
             if "bio_replicate_id" in sub.columns:
                 sub = sub.groupby(["group", "bio_replicate_id"], as_index=False)["metric"].mean()
-            gmap = {g: sub.loc[sub["group"].astype(str) == g, "metric"].to_numpy(dtype=float) for g in group_order if (sub["group"].astype(str) == g).any()}
+            gmap = {g: sub.loc[sub["group"] == g, "metric"].to_numpy(dtype=float) for g in group_order if (sub["group"] == g).any()}
             if len(gmap) == 2:
                 g1, g2 = list(gmap.keys())
                 assump = _check_assumptions(gmap)
                 _, comp = _compare_two_groups(g1, g2, gmap[g1], gmap[g2], assump)
                 tp_results.append({"timepoint": float(tp) if isinstance(tp, (int, float, np.number)) else str(tp), **comp})
-        # Compute per-animal AUC if bio_replicate_id exists
+            elif len(gmap) >= 3:
+                assump = _check_assumptions(gmap)
+                _, _omni, pw = _compare_multi_groups(list(gmap.keys()), gmap, assump)
+                for c in pw:
+                    tp_results.append({"timepoint": float(tp) if isinstance(tp, (int, float, np.number)) else str(tp), **c})
+
+        # Compute per-animal AUC (averaging duplicate measurements per timepoint first!)
         auc_pairwise: list[dict[str, Any]] = []
-        if "bio_replicate_id" in df.columns and len(group_order) == 2:
+        auc_summaries: dict[str, Any] = {}
+        if "bio_replicate_id" in df.columns and len(group_order) >= 2:
+            dedup = df.groupby(["group", "bio_replicate_id", tp_col], as_index=False)["metric"].mean()
             auc_rows = []
-            for (g, bid), sub in df.groupby(["group", "bio_replicate_id"]):
-                sub_s = sub.sort_values("timepoint")
-                tvals = pd.to_numeric(sub_s["timepoint"], errors="coerce").to_numpy(dtype=float)
+            for (g, bid), sub in dedup.groupby(["group", "bio_replicate_id"]):
+                sub_s = sub.sort_values(tp_col)
+                tvals = pd.to_numeric(sub_s[tp_col], errors="coerce").to_numpy(dtype=float)
                 yvals = sub_s["metric"].to_numpy(dtype=float)
                 if len(tvals) >= 2 and np.all(np.isfinite(tvals)):
                     auc_val = float(np.trapezoid(yvals, tvals))
                     auc_rows.append({"group": str(g), "bio_replicate_id": str(bid), "auc": auc_val})
             if auc_rows:
                 auc_df = pd.DataFrame(auc_rows)
-                gmap_auc = {g: auc_df.loc[auc_df["group"] == g, "auc"].to_numpy(dtype=float) for g in group_order}
+                valid_grps = [g for g in group_order if (auc_df["group"] == g).any()]
+                gmap_auc = {g: auc_df.loc[auc_df["group"] == g, "auc"].to_numpy(dtype=float) for g in valid_grps}
+                auc_summaries = {g: _summarize_group(gmap_auc[g]) for g in valid_grps}
                 assump_auc = _check_assumptions(gmap_auc)
-                _, comp_auc = _compare_two_groups(group_order[0], group_order[1], gmap_auc[group_order[0]], gmap_auc[group_order[1]], assump_auc)
-                auc_pairwise.append(comp_auc)
+                if len(valid_grps) == 2:
+                    _, comp_auc = _compare_two_groups(valid_grps[0], valid_grps[1], gmap_auc[valid_grps[0]], gmap_auc[valid_grps[1]], assump_auc)
+                    auc_pairwise = [comp_auc]
+                elif len(valid_grps) >= 3:
+                    _, _, auc_pairwise = _compare_multi_groups(valid_grps, gmap_auc, assump_auc)
         return {
             "design": "longitudinal",
             "primary_test": "Per-timepoint group comparison and trapezoidal AUC",
@@ -413,13 +460,18 @@ def _analyze_single_metric_df(
             "timepoints": [float(t) if isinstance(t, (int, float, np.number)) else str(t) for t in tp_order],
             "timepoint_comparisons": tp_results,
             "pairwise": auc_pairwise,
-            "group_summaries": {},
+            "group_summaries": auc_summaries,
             "warnings": [],
         }, df
 
     # Biological replicate nesting / pseudoreplication guard
     df["group"] = df["group"].astype(str)
-    group_order = [str(g) for g in (ds_cfg.get("group_order") or pd.unique(df["group"]))]
+    requested_order = [str(g) for g in (ds_cfg.get("group_order") or pd.unique(df["group"]))]
+    present_set = set(df["group"].unique())
+    warn_list: list[str] = []
+    group_order = [g for g in requested_order if g in present_set]
+    if len(group_order) < len(requested_order):
+        warn_list.append("empty_group_in_group_order")
     obs_counts = {g: int((df["group"] == g).sum()) for g in group_order}
 
     has_bio = "bio_replicate_id" in df.columns and not df["bio_replicate_id"].isna().any()
@@ -432,7 +484,7 @@ def _analyze_single_metric_df(
 
     if is_nested and has_bio:
         work_df = df.groupby(agg_cols, as_index=False)["metric"].mean()
-        guard_label = nested_model if nested_model == "mixedlm" else "bio_replicate_mean"
+        guard_label = "bio_replicate_mean"
     else:
         work_df = df.copy()
         if "bio_replicate_id" not in work_df.columns:
@@ -442,56 +494,77 @@ def _analyze_single_metric_df(
     groups_map = {g: work_df.loc[work_df["group"] == g, "metric"].to_numpy(dtype=float) for g in group_order}
     group_summaries = {g: _summarize_group(groups_map[g], n_obs=obs_counts.get(g)) for g in group_order}
     assumptions = _check_assumptions(groups_map)
-    warn_list = list(assumptions["warnings"])
+    warn_list.extend(assumptions["warnings"])
 
     omnibus: dict[str, Any] | None = None
     pairwise: list[dict[str, Any]] = []
     primary_test = ""
 
-    # Optional MixedLM nested inference for 2-group cell-level data
-    if is_nested and has_bio and nested_model == "mixedlm" and len(group_order) == 2:
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                md = smf.mixedlm("metric ~ C(group)", df, groups=df["bio_replicate_id"])
-                mdf = md.fit(reml=True)
-            p_vals = [float(v) for k, v in mdf.pvalues.items() if k.startswith("C(group)")]
-            p_val = p_vals[0] if p_vals and np.isfinite(p_vals[0]) else float("nan")
-            if np.isfinite(p_val):
-                primary_test = "Linear mixed-effects model (random intercept per biological replicate)"
-                pairwise = [{
-                    "group1": group_order[0],
-                    "group2": group_order[1],
-                    "test": primary_test,
-                    "p_value": p_val,
-                    "p_label": format_p_value(p_val),
-                    "stars": p_to_stars(p_val),
-                }]
-            else:
-                raise RuntimeError("MixedLM p-value non-finite")
-        except Exception:
+    # Optional MixedLM nested inference (only claimed when MixedLM actually executes & succeeds)
+    if is_nested and has_bio and nested_model == "mixedlm":
+        if len(group_order) == 2:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    md = smf.mixedlm("metric ~ C(group)", df[df["group"].isin(group_order)], groups=df.loc[df["group"].isin(group_order), "bio_replicate_id"])
+                    mdf = md.fit(reml=True)
+                p_vals = [float(v) for k, v in mdf.pvalues.items() if k.startswith("C(group)")]
+                p_val = p_vals[0] if p_vals and np.isfinite(p_vals[0]) else float("nan")
+                if np.isfinite(p_val):
+                    guard_label = "mixedlm"
+                    primary_test = "Linear mixed-effects model (random intercept per biological replicate)"
+                    pairwise = [{
+                        "group1": group_order[0],
+                        "group2": group_order[1],
+                        "test": primary_test,
+                        "p_value": p_val,
+                        "p_label": format_p_value(p_val),
+                        "stars": p_to_stars(p_val),
+                    }]
+                else:
+                    raise RuntimeError("MixedLM p-value non-finite")
+            except Exception:
+                warn_list.append("mixedlm_fallback_to_bio_replicate_mean")
+                guard_label = "bio_replicate_mean"
+                primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions)
+                pairwise = [comp]
+        else:
             warn_list.append("mixedlm_fallback_to_bio_replicate_mean")
             guard_label = "bio_replicate_mean"
+
+    if not primary_test:
+        if design == "two_way" and "factor_a" in work_df.columns and "factor_b" in work_df.columns and len(group_order) >= 2:
+            primary_test, omnibus, pairwise = _run_two_way(work_df, group_order, groups_map, assumptions)
+        elif design == "ordinal":
+            if len(group_order) == 2:
+                primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions, force_nonparametric=True)
+                pairwise = [comp]
+            elif len(group_order) >= 3:
+                primary_test, omnibus, pairwise = _compare_multi_groups(group_order, groups_map, assumptions, force_nonparametric=True)
+            else:
+                primary_test = "Descriptive summary only (single group)"
+        elif design == "paired" and len(group_order) == 2:
+            g1, g2 = group_order[0], group_order[1]
+            s1 = work_df.loc[work_df["group"] == g1, ["bio_replicate_id", "metric"]].groupby("bio_replicate_id", as_index=False)["metric"].mean()
+            s2 = work_df.loc[work_df["group"] == g2, ["bio_replicate_id", "metric"]].groupby("bio_replicate_id", as_index=False)["metric"].mean()
+            merged = s1.merge(s2, on="bio_replicate_id", how="inner", suffixes=("_1", "_2"))
+            if len(merged) < max(len(s1), len(s2)):
+                warn_list.append("unmatched_paired_replicates_excluded")
+            primary_test, comp = _compare_two_groups(
+                g1, g2,
+                merged["metric_1"].to_numpy(dtype=float),
+                merged["metric_2"].to_numpy(dtype=float),
+                assumptions,
+                paired=True,
+            )
+            pairwise = [comp]
+        elif len(group_order) == 2:
             primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions)
             pairwise = [comp]
-    elif design == "two_way" and "factor_a" in work_df.columns and "factor_b" in work_df.columns:
-        primary_test, omnibus, pairwise = _run_two_way(work_df, group_order, groups_map, assumptions)
-    elif design == "ordinal":
-        if len(group_order) == 2:
-            primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions, force_nonparametric=True)
-            pairwise = [comp]
+        elif len(group_order) >= 3:
+            primary_test, omnibus, pairwise = _compare_multi_groups(group_order, groups_map, assumptions)
         else:
-            primary_test, omnibus, pairwise = _compare_multi_groups(group_order, groups_map, assumptions, force_nonparametric=True)
-    elif design == "paired" and len(group_order) == 2:
-        primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions, paired=True)
-        pairwise = [comp]
-    elif len(group_order) == 2:
-        primary_test, comp = _compare_two_groups(group_order[0], group_order[1], groups_map[group_order[0]], groups_map[group_order[1]], assumptions)
-        pairwise = [comp]
-    elif len(group_order) >= 3:
-        primary_test, omnibus, pairwise = _compare_multi_groups(group_order, groups_map, assumptions)
-    else:
-        primary_test = "Descriptive summary only (single group)"
+            primary_test = "Descriptive summary only (single group)"
 
     return {
         "design": design,
@@ -516,27 +589,47 @@ def _analyze_single_metric_df(
 def _aggregate_mif_composition(df: pd.DataFrame, ds_cfg: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Aggregate QuPath per-cell detections into per-sample phenotype % and cells/mm2."""
     class_col = "class" if "class" in df.columns else ds_cfg.get("class_column", "Class")
-    target_class = str(ds_cfg.get("target_class", ""))
     work = df.copy()
     if "bio_replicate_id" not in work.columns:
         work["bio_replicate_id"] = work["source_image"] if "source_image" in work.columns else "S1"
+
+    # Use ONE consistent global target_class across all samples (never mix per-sample top classes)
+    target_class = str(ds_cfg.get("target_class", "")).strip()
+    if not target_class and class_col in work.columns and not work[class_col].dropna().empty:
+        target_class = str(work[class_col].astype(str).value_counts().index[0])
 
     rows = []
     composition_rows = []
     for (grp, bid), sub in work.groupby(["group", "bio_replicate_id"]):
         total = len(sub)
         counts = sub[class_col].astype(str).value_counts().to_dict()
-        roi_area = float(pd.to_numeric(sub["roi_area"], errors="coerce").dropna().iloc[0]) if "roi_area" in sub.columns and not sub["roi_area"].dropna().empty else None
+        roi_area: float | None = None
+        if "roi_area" in sub.columns:
+            if "source_image" in sub.columns:
+                per_img = sub.groupby("source_image")["roi_area"].first()
+                valid_areas = pd.to_numeric(per_img, errors="coerce").dropna()
+                roi_area = float(valid_areas.sum()) if not valid_areas.empty else None
+            else:
+                valid_areas = pd.to_numeric(sub["roi_area"], errors="coerce").dropna()
+                roi_area = float(valid_areas.iloc[0]) if not valid_areas.empty else None
         pct_map = {k: 100.0 * v / total for k, v in counts.items()} if total > 0 else {}
-        composition_rows.append({"group": str(grp), "bio_replicate_id": str(bid), "total_cells": total, "phenotype_pct": pct_map})
-        t_cnt = counts.get(target_class, 0) if target_class else next(iter(counts.values()), 0)
+        t_cnt = counts.get(target_class, 0)
         pct_val = 100.0 * t_cnt / total if total > 0 else 0.0
-        dens_val = (t_cnt / roi_area) if (roi_area and roi_area > 0) else float("nan")
+        dens_val = (float(t_cnt) / roi_area) if (roi_area and roi_area > 0) else None
+        composition_rows.append({
+            "group": str(grp),
+            "bio_replicate_id": str(bid),
+            "total_cells": total,
+            "target_class_count": int(t_cnt),
+            "roi_area": roi_area,
+            "density_cells_per_mm2": dens_val,
+            "phenotype_pct": pct_map,
+        })
         rows.append({
             "group": str(grp),
             "bio_replicate_id": str(bid),
             "metric": pct_val,
-            "density_cells_per_mm2": dens_val,
+            "density_cells_per_mm2": dens_val if dens_val is not None else float("nan"),
             "total_cells": total,
         })
     return pd.DataFrame(rows), {"target_class": target_class, "samples": composition_rows}

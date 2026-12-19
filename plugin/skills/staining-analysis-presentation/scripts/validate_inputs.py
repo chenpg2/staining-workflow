@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from common import (
     load_manifest,
     load_table,
     normalize_stain_key,
+    resolve_calibration_mode,
     resolve_columns,
     resolve_path,
 )
@@ -34,10 +36,40 @@ FIJI_APPROVAL_NOTE = (
 
 
 def _extract_tiff_um_per_px(tif: tifffile.TiffFile) -> float | None:
-    """Attempt to read physical pixel size (um/px) from TIFF tags or ImageJ metadata."""
+    """Read physical pixel size (um/px) ONLY from explicit microscopy metadata (OME-XML or ImageJ unit).
+
+    Intentionally ignores generic print/screen DPI tags (INCH/CENTIMETER without explicit micron unit).
+    """
+    unit_to_um = {
+        "um": 1.0,
+        "micron": 1.0,
+        "microns": 1.0,
+        "micrometer": 1.0,
+        "micrometers": 1.0,
+        "nm": 1e-3,
+        "mm": 1000.0,
+    }
     try:
+        # 1. OME-XML PhysicalSizeX
+        if tif.ome_metadata:
+            root = ET.fromstring(tif.ome_metadata)
+            for elem in root.iter():
+                if elem.tag.endswith("Pixels"):
+                    px_x = elem.attrib.get("PhysicalSizeX")
+                    unit_x = str(elem.attrib.get("PhysicalSizeXUnit", "um")).strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+                    if px_x is not None and unit_x in unit_to_um:
+                        val = float(px_x) * unit_to_um[unit_x]
+                        if val > 0:
+                            return val
+    except Exception:
+        pass
+
+    try:
+        # 2. ImageJ explicit physical unit + XResolution
         ij_meta = tif.imagej_metadata or {}
-        unit = str(ij_meta.get("unit", "")).lower().replace("\u00b5", "u").replace("\u03bc", "u")
+        unit = str(ij_meta.get("unit", "")).strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+        if unit not in unit_to_um:
+            return None
         page = tif.pages[0]
         xres_tag = page.tags.get("XResolution")
         if xres_tag is None:
@@ -46,19 +78,9 @@ def _extract_tiff_um_per_px(tif: tifffile.TiffFile) -> float | None:
         px_per_unit = (val[0] / val[1]) if isinstance(val, tuple) and val[1] else float(val)
         if px_per_unit <= 0:
             return None
-        res_unit_tag = page.tags.get("ResolutionUnit")
-        res_unit = int(res_unit_tag.value) if res_unit_tag is not None else 1
-        if unit in {"um", "micron", "microns", "micrometer", "micrometers"}:
-            return 1.0 / px_per_unit
-        if unit == "mm":
-            return 1000.0 / px_per_unit
-        if res_unit == 3:  # CENTIMETER
-            return 10000.0 / px_per_unit
-        if res_unit == 2:  # INCH
-            return 25400.0 / px_per_unit
+        return unit_to_um[unit] / px_per_unit
     except Exception:
         return None
-    return None
 
 
 def inspect_image_tile(image_path: Path) -> dict[str, Any]:
@@ -81,10 +103,15 @@ def inspect_image_tile(image_path: Path) -> dict[str, Any]:
         try:
             with tifffile.TiffFile(p) as tif:
                 series = tif.series[0]
+                page0 = tif.pages[0]
                 shape = tuple(series.shape)
                 dtype = str(series.dtype)
                 um_per_px = _extract_tiff_um_per_px(tif)
-                if dtype != "uint8":
+                is_rgb_photo = page0.photometric == tifffile.PHOTOMETRIC.RGB
+                ij_meta = tif.imagej_metadata or {}
+                is_fluor_hyperstack = bool(ij_meta.get("hyperstack")) or int(ij_meta.get("channels", 1) or 1) > 1
+
+                if dtype != "uint8" or not is_rgb_photo or is_fluor_hyperstack:
                     return {
                         "exists": True,
                         "width": shape[-1] if len(shape) >= 2 else None,
@@ -93,7 +120,10 @@ def inspect_image_tile(image_path: Path) -> dict[str, Any]:
                         "channels": shape[0] if len(shape) == 3 and shape[0] <= 16 else (shape[-1] if len(shape) == 3 else 1),
                         "is_rgb_8bit": False,
                         "tiff_um_per_px": um_per_px,
-                        "reason": f"Raw {dtype} TIFF ({shape}) requires group-locked LUT rendering to 8-bit RGB in Fiji/QuPath.",
+                        "reason": (
+                            f"Raw {dtype} TIFF ({shape}, photometric={page0.photometric.name}) "
+                            "requires group-locked LUT rendering to 8-bit RGB in Fiji/QuPath."
+                        ),
                     }
                 if len(shape) == 3 and shape[2] in (3, 4):
                     return {
@@ -246,25 +276,49 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
         df = extract_metadata_from_source(df, ds, base_dir=base_dir)
         design = str(ds.get("design", "")).lower()
 
-        if design != "mif_composition" and "metric" not in df.columns:
-            add_ticket(
-                target_skill=upstream,
-                gap_type="missing_metric_column",
-                missing_item=f"Dataset '{ds_id}' is missing metric column '{ds.get('metric_column', 'metric')}'.",
-                why_required="Primary quantitative metric could not be resolved from exported headers.",
-                expected_output_contract=f"Include numeric column '{ds.get('metric_column', 'metric')}' (or configure column_map).",
-                recipe_id="export_measurement_table",
-            )
+        if design == "correlation":
+            for axis_col in ("x", "y"):
+                if axis_col not in df.columns or df[axis_col].dropna().empty:
+                    add_ticket(
+                        target_skill=upstream,
+                        gap_type="missing_metric_column",
+                        missing_item=f"Correlation dataset '{ds_id}' is missing numeric '{axis_col}' column.",
+                        why_required="Form 8 correlation analysis requires paired numeric x and y columns.",
+                        expected_output_contract=f"Specify '{axis_col}_column' in manifest pointing to a numeric column.",
+                        recipe_id="export_measurement_table",
+                    )
+        else:
+            if design != "mif_composition" and "metric" not in df.columns:
+                add_ticket(
+                    target_skill=upstream,
+                    gap_type="missing_metric_column",
+                    missing_item=f"Dataset '{ds_id}' is missing metric column '{ds.get('metric_column', 'metric')}'.",
+                    why_required="Primary quantitative metric could not be resolved from exported headers.",
+                    expected_output_contract=f"Include numeric column '{ds.get('metric_column', 'metric')}' (or configure column_map).",
+                    recipe_id="export_measurement_table",
+                )
 
-        if "group" not in df.columns or df["group"].isna().any():
-            add_ticket(
-                target_skill="user_metadata",
-                gap_type="missing_group_mapping",
-                missing_item=f"Dataset '{ds_id}' lacks complete 'group' labels.",
-                why_required="Statistical comparison requires unambiguous experimental group assignments per sample.",
-                expected_output_contract="Provide 'group' column, 'source_regex', or 'sample_metadata' mapping in manifest.",
-                recipe_id="add_group_metadata",
-            )
+            if "group" not in df.columns or df["group"].isna().any():
+                add_ticket(
+                    target_skill="user_metadata",
+                    gap_type="missing_group_mapping",
+                    missing_item=f"Dataset '{ds_id}' lacks complete 'group' labels.",
+                    why_required="Statistical comparison requires unambiguous experimental group assignments per sample.",
+                    expected_output_contract="Provide 'group' column, 'source_regex', or 'sample_metadata' mapping in manifest.",
+                    recipe_id="add_group_metadata",
+                )
+            elif ds.get("group_order"):
+                present = set(df["group"].astype(str).unique())
+                missing_grps = [str(g) for g in ds["group_order"] if str(g) not in present]
+                if missing_grps:
+                    add_ticket(
+                        target_skill="user_metadata",
+                        gap_type="missing_group_mapping",
+                        missing_item=f"Dataset '{ds_id}' group_order lists groups absent from CSV: {missing_grps}.",
+                        why_required="Every group declared in group_order must match actual group labels in the table.",
+                        expected_output_contract=f"Align 'group_order' with CSV group labels {sorted(present)}.",
+                        recipe_id="add_group_metadata",
+                    )
 
         dual_metric = bool(ds.get("dual_metric") or (form == "form5" and stain_rule.get("requires_denominator_for_dual")))
         if dual_metric and ("denominator" not in df.columns or df["denominator"].isna().any()):
@@ -277,9 +331,10 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
                 recipe_id="export_total_tissue_area",
             )
 
-        obs_unit = str(ds.get("observation_unit") or stain_rule.get("default_observation_unit", "sample")).lower()
+        explicit_obs_unit = ds.get("observation_unit")
+        obs_unit = str(explicit_obs_unit or stain_rule.get("default_observation_unit", "sample")).lower()
         has_bio_id = "bio_replicate_id" in df.columns and not df["bio_replicate_id"].isna().any()
-        if obs_unit in {"cell", "fov"} and not has_bio_id:
+        if obs_unit in {"cell", "fov"} and not has_bio_id and design != "correlation":
             add_ticket(
                 target_skill="user_metadata" if "source_image" not in df.columns else upstream,
                 gap_type="pseudoreplication_missing_bio_id",
@@ -288,9 +343,9 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
                 expected_output_contract="Add 'bio_replicate_id' (e.g., animal_id/mouse_id/slide_id) per row or configure 'source_regex'/'sample_metadata'.",
                 recipe_id="add_bio_replicate_id",
             )
-        elif "group" in df.columns and not has_bio_id and len(df) > 0:
+        elif "group" in df.columns and not has_bio_id and len(df) > 0 and not explicit_obs_unit:
             max_per_group = int(df.groupby("group").size().max())
-            if max_per_group >= 20 and design != "mif_composition":
+            if max_per_group >= 20 and design not in {"mif_composition", "correlation"}:
                 add_ticket(
                     target_skill="user_metadata",
                     gap_type="pseudoreplication_missing_bio_id",
@@ -418,9 +473,7 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
                 )
 
         # Modality-specific calibration checks
-        cal_mode = str(
-            img_cfg.get("calibration_mode") or stain_rule.get("default_calibration_mode", "microscopy")
-        ).strip().lower()
+        cal_mode = resolve_calibration_mode(img_cfg, manifest)
         if cal_mode == "microscopy":
             has_um = img_cfg.get("um_per_px") is not None or info.get("tiff_um_per_px") is not None
             if not has_um:
@@ -443,19 +496,37 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
                     recipe_id="query_pixel_calibration",
                 )
         elif cal_mode == "radiance":
-            if img_cfg.get("radiance_min") is None or img_cfg.get("radiance_max") is None:
+            rmin, rmax = img_cfg.get("radiance_min"), img_cfg.get("radiance_max")
+            if rmin is None or rmax is None or float(rmin) >= float(rmax):
                 add_ticket(
                     target_skill="user_metadata",
                     gap_type="missing_radiance_bounds",
-                    missing_item=f"In-vivo radiance image '{img_id}' lacks shared 'radiance_min' and 'radiance_max'.",
+                    missing_item=f"In-vivo radiance image '{img_id}' lacks valid shared 'radiance_min < radiance_max'.",
                     why_required="Scale-3 IVIS/NIRF panels must display an honest shared pseudocolor radiance colorbar.",
-                    expected_output_contract="Specify shared 'radiance_min', 'radiance_max', and 'radiance_unit' (e.g., 'p/s/cm2/sr') in manifest.",
+                    expected_output_contract="Specify shared 'radiance_min', 'radiance_max' (min < max), and 'radiance_unit' (e.g., 'p/s/cm2/sr') in manifest.",
                     recipe_id="add_radiance_calibration",
                 )
         elif cal_mode == "none":
             pass
         else:
             warnings.append(f"Image '{img_id}': unrecognized calibration_mode '{cal_mode}'; expected microscopy|macro|radiance|none.")
+
+    # Cross-tile shared radiance consistency check
+    rad_specs = []
+    for im in images:
+        if resolve_calibration_mode(im, manifest) == "radiance":
+            rmin, rmax = im.get("radiance_min"), im.get("radiance_max")
+            if rmin is not None and rmax is not None and float(rmin) < float(rmax):
+                rad_specs.append((float(rmin), float(rmax), str(im.get("radiance_unit", "p/s/cm2/sr")).strip()))
+    if len(set(rad_specs)) > 1:
+        add_ticket(
+            target_skill="user_metadata",
+            gap_type="mismatched_radiance_bounds",
+            missing_item=f"Radiance tiles declare inconsistent bounds/units across panels: {sorted(set(rad_specs))}.",
+            why_required="Comparative IVIS/NIRF panels must share identical radiance display bounds and units to prevent visual intensity distortion.",
+            expected_output_contract="Re-export IVIS/NIRF RGB tiles using one identical (radiance_min, radiance_max, radiance_unit) and update manifest.",
+            recipe_id="add_radiance_calibration",
+        )
 
     status = "NEEDS_BACKFILL" if tickets else "READY"
     report = {
@@ -480,8 +551,11 @@ def validate_manifest(manifest_path: Path, out_dir: Path | None = None) -> dict[
         odir = Path(out_dir)
         odir.mkdir(parents=True, exist_ok=True)
         (odir / "validation_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        tickets_file = odir / "backfill_tickets.json"
         if tickets:
-            (odir / "backfill_tickets.json").write_text(json.dumps(tickets, indent=2, ensure_ascii=False), encoding="utf-8")
+            tickets_file.write_text(json.dumps(tickets, indent=2, ensure_ascii=False), encoding="utf-8")
+        elif tickets_file.exists():
+            tickets_file.unlink()
 
     return report
 

@@ -13,13 +13,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from common import STAIN_RULES, load_manifest, normalize_stain_key
+from common import STAIN_RULES, load_manifest, normalize_stain_key, resolve_calibration_mode
 
 
-def _format_scale_note_en(images: list[dict[str, Any]]) -> str:
+def _format_scale_note_en(images: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
     notes = []
     for im in images:
-        mode = str(im.get("calibration_mode", "microscopy")).lower()
+        mode = resolve_calibration_mode(im, manifest)
         if mode == "microscopy" and im.get("bar_length"):
             notes.append(f"scale bar = {im['bar_length']:g} μm")
         elif mode == "macro" and im.get("bar_length"):
@@ -60,7 +60,7 @@ def generate_captions(
     )
     form = str(manifest.get("form", "form2")).lower()
     images = manifest.get("images") or []
-    scale_note = _format_scale_note_en(images)
+    scale_note = _format_scale_note_en(images, manifest)
 
     stats_summary: dict[str, Any] = {"status": "qualitative_only", "datasets": {}}
     if stats_summary_path is not None and Path(stats_summary_path).exists():
@@ -87,13 +87,27 @@ def generate_captions(
     else:
         ds_parts_en = []
         for ds_id, ds in datasets.items():
-            n_str = _summarize_n_range(ds.get("group_summaries") or {})
-            test_name = ds.get("primary_test", "statistical comparison")
-            guard = ds.get("pseudoreplication_guard", "sample_level")
-            sig_pairs = [p for p in (ds.get("pairwise") or []) if p.get("p_value", 1.0) < 0.05]
-            p_txt = ", ".join(f"{p['group1']} vs. {p['group2']}: {p['p_label']}" for p in sig_pairs) if sig_pairs else "all pairwise comparisons non-significant"
-            nest_note = f"; statistical inference performed at biological-replicate level ({guard})" if guard != "sample_level" else ""
-            ds_parts_en.append(f"`{ds_id}` ({n_str} biological replicates per group; {test_name}{nest_note}; {p_txt})")
+            if ds.get("correlation"):
+                c = ds["correlation"]
+                r_str = f"{c['r']:.3f}" if c.get("r") is not None else "NA"
+                ds_parts_en.append(
+                    f"`{ds_id}` (n = {ds.get('n_samples', 0)} samples; {ds.get('primary_test', 'correlation')}; r = {r_str}, {c.get('p_label', '')})"
+                )
+            elif ds.get("design") == "longitudinal":
+                tps = ds.get("timepoints") or []
+                auc_pairs = ds.get("pairwise") or []
+                auc_txt = ", ".join(f"{p['group1']} vs. {p['group2']}: {p['p_label']}" for p in auc_pairs) if auc_pairs else "descriptive time-course"
+                ds_parts_en.append(
+                    f"`{ds_id}` (longitudinal across timepoints {tps}; AUC comparisons: {auc_txt})"
+                )
+            else:
+                n_str = _summarize_n_range(ds.get("group_summaries") or {})
+                test_name = ds.get("primary_test", "statistical comparison")
+                guard = ds.get("pseudoreplication_guard", "sample_level")
+                sig_pairs = [p for p in (ds.get("pairwise") or []) if p.get("p_value", 1.0) < 0.05]
+                p_txt = ", ".join(f"{p['group1']} vs. {p['group2']}: {p['p_label']}" for p in sig_pairs) if sig_pairs else "all pairwise comparisons non-significant"
+                nest_note = f"; statistical inference performed at biological-replicate level ({guard})" if guard != "sample_level" else ""
+                ds_parts_en.append(f"`{ds_id}` ({n_str} biological replicates per group; {test_name}{nest_note}; {p_txt})")
         lines.append(
             f"**{stain['en_name']} staining and quantitative analysis.** "
             f"Representative display panels ({scale_note}) illustrate {stain['meaning_en']}. "
@@ -113,19 +127,29 @@ def generate_captions(
         )
     else:
         for ds_id, ds in datasets.items():
-            gs = ds.get("group_summaries") or {}
-            grp_desc = ", ".join(
-                f"{g} ({v['mean']:.2f} ± {v['sd']:.2f}, n = {v['n_bio_replicates']})"
-                for g, v in gs.items()
-            )
-            pairs = ds.get("pairwise") or []
-            pair_desc = "; ".join(f"{p['group1']} vs. {p['group2']} ({p['p_label']})" for p in pairs)
             if ds.get("correlation"):
                 c = ds["correlation"]
+                r_str = f"{c['r']:.3f}" if c.get("r") is not None else "NA"
                 lines.append(
-                    f"For `{ds_id}`, {c['method'].title()} correlation analysis across n = {ds.get('n_samples', 0)} samples yielded r = {c['r']:.3f} ({c['p_label']})."
+                    f"For `{ds_id}`, {c['method'].title()} correlation analysis across n = {ds.get('n_samples', 0)} samples yielded r = {r_str} ({c['p_label']})."
+                )
+            elif ds.get("design") == "longitudinal":
+                tps = ds.get("timepoints") or []
+                auc_pairs = "; ".join(f"{p['group1']} vs. {p['group2']} ({p['p_label']})" for p in (ds.get("pairwise") or []))
+                tp_sig = [t for t in (ds.get("timepoint_comparisons") or []) if t.get("p_value", 1.0) < 0.05]
+                tp_desc = "; ".join(f"t={t['timepoint']} {t['group1']} vs. {t['group2']} ({t['p_label']})" for t in tp_sig[:4])
+                lines.append(
+                    f"Longitudinal {stain['en_name']} analysis for `{ds_id}` across timepoints {tps} yielded AUC comparisons: {auc_pairs or 'descriptive summary'}"
+                    + (f", with significant per-timepoint differences at {tp_desc}." if tp_desc else ".")
                 )
             else:
+                gs = ds.get("group_summaries") or {}
+                grp_desc = ", ".join(
+                    f"{g} ({v['mean']:.2f} ± {v['sd']:.2f}, n = {v['n_bio_replicates']})"
+                    for g, v in gs.items()
+                )
+                pairs = ds.get("pairwise") or []
+                pair_desc = "; ".join(f"{p['group1']} vs. {p['group2']} ({p['p_label']})" for p in pairs)
                 lines.append(
                     f"Quantitative {stain['en_name']} analysis for `{ds_id}` showed group values of {grp_desc}. "
                     f"Between-group comparisons using {ds.get('primary_test', 'statistical testing')} yielded: {pair_desc or 'descriptive summary only'}."
@@ -146,7 +170,10 @@ def generate_captions(
             "Normality (Shapiro-Wilk) and variance homogeneity (Levene/Brown-Forsythe) were evaluated prior to test selection."
         )
         for ds_id, ds in datasets.items():
-            n_str = _summarize_n_range(ds.get("group_summaries") or {})
+            if ds.get("correlation"):
+                n_str = f"n = {ds.get('n_samples', 0)}"
+            else:
+                n_str = _summarize_n_range(ds.get("group_summaries") or {})
             lines.append(f"- **{ds_id}**: {ds.get('primary_test', '')} ({n_str}; guard: `{ds.get('pseudoreplication_guard', 'sample_level')}`).")
     lines.append("")
 
@@ -159,13 +186,26 @@ def generate_captions(
         lines.append("- **统计说明**：本图为定性/空间通道解卷积展示（Form 4），未附加编造的统计柱状图。")
     else:
         for ds_id, ds in datasets.items():
-            gs = ds.get("group_summaries") or {}
-            g_cn = "；".join(
-                f"{g} 均值 {v['mean']:.2f} ± {v['sd']:.2f}（生物学重复 n = {v['n_bio_replicates']}，总观测数 {v['n_observations']}）"
-                for g, v in gs.items()
-            )
-            p_cn = "；".join(f"{p['group1']} vs {p['group2']}: {p['p_label']} ({p['stars']})" for p in (ds.get("pairwise") or []))
-            lines.append(f"- **指标 `{ds_id}`**：{g_cn}。检验方法：{ds.get('primary_test', '')}；检验结果：{p_cn or '仅描述性汇总'}。")
+            if ds.get("correlation"):
+                c = ds["correlation"]
+                r_str = f"{c['r']:.3f}" if c.get("r") is not None else "NA"
+                lines.append(
+                    f"- **相关性指标 `{ds_id}`**：样本量 n = {ds.get('n_samples', 0)}，检验方法：{ds.get('primary_test', '')}；结果：r = {r_str}，{c.get('p_label', '')}。"
+                )
+            elif ds.get("design") == "longitudinal":
+                tps = ds.get("timepoints") or []
+                p_cn = "；".join(f"{p['group1']} vs {p['group2']}: {p['p_label']} ({p['stars']})" for p in (ds.get("pairwise") or []))
+                lines.append(
+                    f"- **纵向时间序列指标 `{ds_id}`**：时间点 {tps}，检验方法：{ds.get('primary_test', '')}；AUC 组间检验：{p_cn or '仅描述性汇总'}。"
+                )
+            else:
+                gs = ds.get("group_summaries") or {}
+                g_cn = "；".join(
+                    f"{g} 均值 {v['mean']:.2f} ± {v['sd']:.2f}（生物学重复 n = {v['n_bio_replicates']}，总观测数 {v['n_observations']}）"
+                    for g, v in gs.items()
+                )
+                p_cn = "；".join(f"{p['group1']} vs {p['group2']}: {p['p_label']} ({p['stars']})" for p in (ds.get("pairwise") or []))
+                lines.append(f"- **指标 `{ds_id}`**：{g_cn}。检验方法：{ds.get('primary_test', '')}；检验结果：{p_cn or '仅描述性汇总'}。")
     lines.append("")
 
     out_md.write_text("\n".join(lines), encoding="utf-8")

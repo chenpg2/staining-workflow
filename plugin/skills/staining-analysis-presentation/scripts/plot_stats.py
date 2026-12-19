@@ -44,7 +44,7 @@ def add_significance_brackets(
     show_ns: bool = False,
     max_brackets: int = 8,
 ) -> float:
-    """Draw non-overlapping significance brackets and expand ylim cleanly."""
+    """Draw non-overlapping significance brackets using point-aware spacing and expand ylim."""
     valid = []
     for comp in comparisons or []:
         g1, g2 = str(comp.get("group1", "")), str(comp.get("group2", ""))
@@ -64,28 +64,59 @@ def add_significance_brackets(
     if not valid:
         return ymax
 
-    # Pack shortest spans first into vertical tiers so overlapping intervals never collide
+    # Pack shortest spans first into vertical tiers, checking BOTH bracket-span and text-width collision
     valid.sort(key=lambda item: (item[0], item[1]))
     valid = valid[:max_brackets]
+
+    fig = ax.figure
+    bbox = ax.get_position()
+    ax_w_pt = max(bbox.width * fig.get_figwidth() * 72.0, 90.0)
+    ax_h_pt = max(bbox.height * fig.get_figheight() * 72.0, 90.0)
+    xlim = ax.get_xlim()
+    xspan = max(xlim[1] - xlim[0], 1.0)
+    fontsize = 6.5 if (p_style == "exact" and len(valid) >= 4) else (7.0 if p_style == "exact" else 8.2)
 
     tier_spans: list[list[tuple[float, float]]] = []
     placements: list[tuple[int, float, float, str]] = []
     for _span, x1, x2, label, _p in valid:
+        mid = 0.5 * (x1 + x2)
+        est_text_w_data = ((len(label) * fontsize * 0.68 + 8.0) / ax_w_pt) * xspan
+        occ_l = min(x1, mid - 0.5 * est_text_w_data)
+        occ_r = max(x2, mid + 0.5 * est_text_w_data)
         placed_tier = None
         for t_idx, spans in enumerate(tier_spans):
-            # Treat touching endpoints as overlapping so brackets stay cleanly separated
-            if all(x2 < s1 or x1 > s2 for s1, s2 in spans):
-                spans.append((x1, x2))
+            if all(occ_r < s1 or occ_l > s2 for s1, s2 in spans):
+                spans.append((occ_l, occ_r))
                 placed_tier = t_idx
                 break
         if placed_tier is None:
-            tier_spans.append([(x1, x2)])
+            tier_spans.append([(occ_l, occ_r)])
             placed_tier = len(tier_spans) - 1
         placements.append((placed_tier, x1, x2, label))
 
-    step = yrange * 0.11
-    tick_h = yrange * 0.025
-    base_y = ymax + yrange * 0.04
+    n_tiers = len(tier_spans)
+    tier_pt = (fontsize * 2.25 + 4.0) if p_style == "exact" else (fontsize * 1.7 + 3.5)
+    tick_pt = 3.2
+    text_pad_pt = 1.8
+    base_pad_pt = 6.0
+    top_pad_pt = 8.0
+    needed_pt = base_pad_pt + n_tiers * tier_pt + top_pad_pt
+
+    # Solve exact data-unit step so physical display spacing is always >= tier_pt
+    frac = min(needed_pt / ax_h_pt, 0.72)
+    if needed_pt / ax_h_pt > 0.68:
+        # Gently grow figure height if too many tiers for a short panel
+        scale_h = (needed_pt / 0.65) / ax_h_pt
+        fig.set_figheight(fig.get_figheight() * min(scale_h, 1.5))
+        ax_h_pt = max(ax.get_position().height * fig.get_figheight() * 72.0, 90.0)
+        frac = min(needed_pt / ax_h_pt, 0.72)
+
+    total_span = yrange / max(1.0 - frac, 0.25)
+    pt_to_data = total_span / ax_h_pt
+    step = tier_pt * pt_to_data
+    tick_h = tick_pt * pt_to_data
+    text_pad = text_pad_pt * pt_to_data
+    base_y = ymax + base_pad_pt * pt_to_data
     highest_y = ymax
 
     for tier, x1, x2, label in placements:
@@ -93,17 +124,17 @@ def add_significance_brackets(
         ax.plot([x1, x1, x2, x2], [y - tick_h, y, y, y - tick_h], color="#111111", lw=0.85, clip_on=False)
         ax.text(
             (x1 + x2) / 2.0,
-            y + yrange * 0.012,
+            y + text_pad,
             label,
             ha="center",
             va="bottom",
-            fontsize=7.2 if p_style == "exact" else 8.5,
+            fontsize=fontsize,
             fontweight="bold" if p_style == "stars" else "normal",
             color="#111111",
         )
-        highest_y = max(highest_y, y + yrange * 0.06)
+        highest_y = max(highest_y, y + (fontsize * 1.3 + text_pad_pt) * pt_to_data)
 
-    ax.set_ylim(ymin, highest_y + yrange * 0.08)
+    ax.set_ylim(ymin, highest_y + top_pad_pt * pt_to_data)
     return highest_y
 
 
@@ -158,7 +189,8 @@ def _plot_bar_variants(
     markers = style["markers"]
     rng = np.random.default_rng(17)
 
-    max_data = 0.0
+    max_data = -float("inf")
+    min_data = float("inf")
     for idx, grp in enumerate(groups):
         color = palette[idx % len(palette)]
         marker = markers[idx % len(markers)] if plot_type == "bar_dual" else "o"
@@ -175,6 +207,7 @@ def _plot_bar_variants(
 
         ax.errorbar(xs[idx], mean_val, yerr=err_val, fmt="none", ecolor="#111111" if plot_type != "bar_open" else color, elinewidth=0.9, capsize=3, zorder=3)
         max_data = max(max_data, mean_val + err_val)
+        min_data = min(min_data, mean_val - err_val)
 
         if not bio_df.empty and "group" in bio_df.columns:
             pts = bio_df.loc[bio_df["group"].astype(str) == grp, "metric"].to_numpy(dtype=float)
@@ -191,6 +224,7 @@ def _plot_bar_variants(
             )
             if len(pts):
                 max_data = max(max_data, float(np.max(pts)))
+                min_data = min(min_data, float(np.min(pts)))
 
     ax.set_xticks(xs)
     if plot_type == "bar_matrix" and panel_cfg.get("matrix_rows"):
@@ -206,8 +240,17 @@ def _plot_bar_variants(
         rot = 25 if any(len(g) > 9 for g in groups) else 0
         ax.set_xticklabels(groups, rotation=rot, ha="right" if rot else "center")
 
-    top_lim = max(max_data * 1.15, 1.0)
-    ax.set_ylim(0, top_lim)
+    if not np.isfinite(max_data) or not np.isfinite(min_data):
+        bottom_lim, top_lim = 0.0, 1.0
+    else:
+        span = max(max_data - min(0.0, min_data), abs(max_data), abs(min_data), 1e-6)
+        bottom_lim = 0.0 if min_data >= 0 else min_data - span * 0.15
+        top_lim = max_data + span * 0.15 if max_data > 0 else max(0.0, max_data + span * 0.15)
+        if top_lim <= bottom_lim:
+            top_lim = bottom_lim + 1.0
+    if bottom_lim < 0:
+        ax.axhline(0.0, color="#333333", lw=0.7, zorder=1)
+    ax.set_ylim(bottom_lim, top_lim)
     return {g: float(x) for g, x in zip(groups, xs)}
 
 
@@ -421,6 +464,32 @@ def render_stat_panel(
     return fig
 
 
+def prepare_dataset_frame(
+    manifest: dict[str, Any],
+    base_dir: Path,
+    ds_stats: dict[str, Any],
+    ds_id: str,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Load and normalize a dataset DataFrame identically for plot_stats and compose_figure."""
+    ds_cfgs = {str(d.get("id", "dataset")): d for d in (manifest.get("datasets") or [])}
+    base_id = ds_stats.get("derived_from", ds_id)
+    cfg = dict(ds_cfgs.get(base_id, {}))
+    if ds_stats.get("derived_from"):
+        cfg["ylabel"] = cfg.get("normalized_ylabel") or f"{cfg.get('ylabel', base_id)} (%)"
+        cfg["plot_type"] = cfg.get("plot_type") or "bar_dual"
+    elif cfg.get("dual_metric") and not cfg.get("plot_type"):
+        cfg["plot_type"] = "bar_dual"
+
+    raw_df = pd.DataFrame()
+    if cfg.get("path"):
+        df_t = load_table(resolve_path(cfg["path"], base_dir))
+        df_t, _ = resolve_columns(df_t, manifest, cfg)
+        raw_df = extract_metadata_from_source(df_t, cfg, base_dir=base_dir)
+        if ds_stats.get("derived_from") and "metric" in raw_df.columns and "denominator" in raw_df.columns:
+            raw_df["metric"] = 100.0 * raw_df["metric"] / raw_df["denominator"].replace(0, np.nan)
+    return cfg, raw_df
+
+
 def render_all_stat_panels(
     manifest_path: Path,
     stats_dir: Path,
@@ -441,24 +510,8 @@ def render_all_stat_panels(
     if stats_summary.get("status") == "qualitative_only":
         return written
 
-    ds_cfgs = {str(d.get("id", "dataset")): d for d in (manifest.get("datasets") or [])}
     for ds_id, ds_stats in (stats_summary.get("datasets") or {}).items():
-        base_id = ds_stats.get("derived_from", ds_id)
-        cfg = dict(ds_cfgs.get(base_id, {}))
-        if ds_stats.get("derived_from"):
-            cfg["ylabel"] = cfg.get("normalized_ylabel") or f"{cfg.get('ylabel', base_id)} (%)"
-            cfg["plot_type"] = cfg.get("plot_type") or "bar_dual"
-        elif cfg.get("dual_metric") and not cfg.get("plot_type"):
-            cfg["plot_type"] = "bar_dual"
-
-        raw_df = pd.DataFrame()
-        if cfg.get("path"):
-            df_t = load_table(resolve_path(cfg["path"], base_dir))
-            df_t, _ = resolve_columns(df_t, manifest, cfg)
-            raw_df = extract_metadata_from_source(df_t, cfg, base_dir=base_dir)
-            if ds_stats.get("derived_from") and "metric" in raw_df.columns and "denominator" in raw_df.columns:
-                raw_df["metric"] = 100.0 * raw_df["metric"] / raw_df["denominator"].replace(0, np.nan)
-
+        cfg, raw_df = prepare_dataset_frame(manifest, base_dir, ds_stats, ds_id)
         fig = render_stat_panel(cfg, ds_stats, raw_df, style, ax=None)
         for ext in ("pdf", "svg", "png"):
             out_path = panels_dir / f"stat_{ds_id}.{ext}"

@@ -118,7 +118,11 @@ fi
 # --- INSTALL MODE ---
 mkdir -p "${HOME}/.gemini/config/plugins" "${HOME}/.agents/skills" "${HOME}/.codex/skills" "${HOME}/.claude/skills"
 
-# 1. Sync plugin directory cleanly to Antigravity plugin location
+# 1. Verify source exists before touching destination, then sync plugin directory cleanly
+if [[ ! -d "${PLUGIN_SRC}" || ! -f "${PLUGIN_SRC}/plugin.json" ]]; then
+  echo "FAIL plugin source missing or invalid: ${PLUGIN_SRC}" >&2
+  exit 1
+fi
 rm -rf "${PLUGIN_DST}"
 cp -R "${PLUGIN_SRC}" "${PLUGIN_DST}"
 python3 -c "import json; d=json.load(open('${PLUGIN_DST}/plugin.json')); assert d['name']=='staining-workflow'"
@@ -146,16 +150,16 @@ if [[ -f "${CODEX_AGENTS_MD}" && ! -f "${CODEX_AGENTS_BAK}" ]]; then
 fi
 touch "${CODEX_AGENTS_MD}"
 
-python3 - "${CODEX_AGENTS_MD}" <<PYEOF
-import re, sys
+CODEX_BLOCK="${CODEX_BLOCK}" python3 - "${CODEX_AGENTS_MD}" <<'PYEOF'
+import os, re, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
-block = """${CODEX_BLOCK}""".strip() + "\n"
+block = os.environ["CODEX_BLOCK"].strip() + "\n"
 text = target.read_text(encoding="utf-8")
 pattern = re.compile(r"<!-- STAINING-WORKFLOW:START -->.*?<!-- STAINING-WORKFLOW:END -->\n?", re.DOTALL)
 if pattern.search(text):
-    new_text = pattern.sub(block, text)
+    new_text = pattern.sub(lambda _m: block, text)
 else:
     sep = "" if (not text or text.endswith("\n\n")) else ("\n" if text.endswith("\n") else "\n\n")
     new_text = text + sep + block

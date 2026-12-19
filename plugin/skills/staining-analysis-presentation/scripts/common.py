@@ -481,7 +481,7 @@ STAIN_ALIASES: dict[str, str] = {
 }
 
 NATIVE_COLUMN_ALIASES: dict[str, list[str]] = {
-    "source_image": ["source_image", "image", "label", "slide", "file", "filename", "image name", "core"],
+    "source_image": ["source_image", "image", "label", "slice", "slide", "file", "filename", "image name", "core"],
     "group": ["group", "treatment", "condition", "cohort"],
     "bio_replicate_id": [
         "bio_replicate_id",
@@ -644,10 +644,28 @@ def normalize_stain_key(name: str) -> str:
     compact = re.sub(r"[\s\-_/]+", "_", cleaned)
     if compact in STAIN_RULES:
         return compact
-    for alias, target in STAIN_ALIASES.items():
-        if alias in cleaned:
-            return target
+    # Longest aliases first with word boundaries for ASCII aliases so e.g. 'DHE' never matches 'he'
+    for alias, target in sorted(STAIN_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if alias.isascii():
+            if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", cleaned):
+                return target
+        else:
+            if alias in cleaned:
+                return target
     return compact or "unknown"
+
+
+def resolve_calibration_mode(img_cfg: dict[str, Any], manifest: dict[str, Any]) -> str:
+    """Resolve effective image calibration mode using per-image override or stain default."""
+    if img_cfg.get("calibration_mode"):
+        return str(img_cfg["calibration_mode"]).strip().lower()
+    stain_key = normalize_stain_key(img_cfg.get("stain") or manifest.get("stain", ""))
+    if stain_key in STAIN_RULES and STAIN_RULES[stain_key].get("default_calibration_mode"):
+        return str(STAIN_RULES[stain_key]["default_calibration_mode"]).lower()
+    manifest_key = manifest.get("stain_key") or normalize_stain_key(manifest.get("stain", ""))
+    if manifest_key in STAIN_RULES and STAIN_RULES[manifest_key].get("default_calibration_mode"):
+        return str(STAIN_RULES[manifest_key]["default_calibration_mode"]).lower()
+    return "microscopy"
 
 
 def get_journal_style(preset: str = "nature") -> dict[str, Any]:
@@ -743,23 +761,28 @@ def resolve_columns(
             if canonical not in out.columns:
                 out[canonical] = out[matched]
 
-    # Metric column
-    metric_candidates = [
-        cfg.get("metric_column"),
-        user_map.get("metric"),
-        "metric",
-        "Positive %",
-        "%Area",
-        "H-score",
-        "DAB: Mean",
-        "Mean",
-        "IntDen",
-        "Area um^2",
-        "Area",
-    ]
+    # Metric column: if caller explicitly configured metric_column / column_map['metric'], never silently fallback
+    design = str(cfg.get("design", "")).strip().lower()
+    explicit_metric = cfg.get("metric_column") or user_map.get("metric")
+    if explicit_metric:
+        metric_candidates = [explicit_metric]
+    else:
+        metric_candidates = [
+            "metric",
+            "Positive %",
+            "%Area",
+            "H-score",
+            "DAB: Mean",
+            "Cell: Area",
+            "Mean",
+            "IntDen",
+            "RawIntDen",
+            "Area um^2",
+            "Area",
+        ]
     metric_col = _find_col(norm_to_orig, metric_candidates)
     dropped_nan = 0
-    if metric_col is not None and cfg.get("design") != "mif_composition":
+    if metric_col is not None and design not in {"mif_composition", "correlation"}:
         col_map["metric"] = metric_col
         out["metric"] = pd.to_numeric(out[metric_col], errors="coerce")
         before = len(out)
@@ -767,17 +790,21 @@ def resolve_columns(
         dropped_nan = before - len(out)
 
     # Denominator column (e.g., total tissue / heart area for Form 5 dual-metric)
-    denom_candidates = [
-        cfg.get("denominator_column"),
-        user_map.get("denominator"),
-        "denominator",
-        "total_area",
-        "total_tissue_area",
-        "heart_area",
-        "total_heart_area",
-    ]
+    explicit_denom = cfg.get("denominator_column") or user_map.get("denominator")
+    if explicit_denom:
+        denom_candidates = [explicit_denom]
+    else:
+        denom_candidates = [
+            "denominator",
+            "total_area",
+            "total_tissue_area",
+            "heart_area",
+            "total_heart_area",
+            "Area um^2",
+            "Area",
+        ]
     denom_col = _find_col(norm_to_orig, denom_candidates)
-    if denom_col is not None:
+    if denom_col is not None and (explicit_denom or denom_col != metric_col):
         col_map["denominator"] = denom_col
         out["denominator"] = pd.to_numeric(out[denom_col], errors="coerce")
 
