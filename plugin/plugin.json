@@ -1,0 +1,12 @@
+{
+  "name": "staining-workflow",
+  "displayName": "Staining Analysis & Presentation Workflow",
+  "version": "1.0.0",
+  "description": "Coordinates QuPath and Fiji upstream staining analysis with downstream statistics, Depth-B publication multi-panel compositing, bidirectional backfill, and bilingual captions.",
+  "author": "chenpg",
+  "suggestedPrompts": [
+    "Validate my QuPath Masson export and generate a Nature-style dual-metric multi-panel figure with timeline",
+    "Analyze nested WGA single-cell cross-sectional areas from Fiji without pseudoreplication and render a Science Advances SuperPlot",
+    "Assemble a Cell-style Form 4 Prussian Blue color-deconvolution figure with calibrated scale bars and bilingual captions"
+  ]
+}
